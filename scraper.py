@@ -695,6 +695,8 @@ def _nugget_fetch_day(day: date) -> list[dict]:
         playing_text = playing_el.get_text(strip=True)
         m = re.search(r'\bat\s+(.+)$', playing_text, re.IGNORECASE)
         time_str = m.group(1).replace("|", "·").strip() if m else playing_text
+        if not re.search(r'\d', time_str):
+            continue  # "Closed": the theater is dark that day
 
         img = card.select_one(".movie-now-thumb")
         image = img.get("src", "") if img else ""
