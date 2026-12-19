@@ -899,8 +899,9 @@ def event_datetimes(ev: dict, occurrence_date: date) -> tuple[datetime, datetime
         days = max(1, round(hours / 24))
         end_utc = start_utc + timedelta(days=days)
         return start_utc, end_utc, True
-    start_utc = start_dt.replace(
-        year=occurrence_date.year, month=occurrence_date.month, day=occurrence_date.day)
+    # The local clock time on the occurrence's date, whose UTC date and offset may differ.
+    start_local = datetime.combine(occurrence_date, start_dt.astimezone(EASTERN).timetz())
+    start_utc = start_local.astimezone(timezone.utc)
     hours = parse_duration_hours(duration_str)
     if hours >= 20:
         hours = 1.0
@@ -909,8 +910,9 @@ def event_datetimes(ev: dict, occurrence_date: date) -> tuple[datetime, datetime
 
 def gcal_url(ev: dict, occurrence_date: date) -> str:
     start_utc, end_utc, is_all_day = event_datetimes(ev, occurrence_date)
-    title = ev.get("title", "")
-    location = ev.get("location", "") or ev.get("address", "")
+    # Stored escaped for the page.
+    title = html_mod.unescape(ev.get("title", ""))
+    location = html_mod.unescape(ev.get("location", "") or ev.get("address", ""))
     desc_html = ev.get("description") or ev.get("about") or ""
     _d = re.sub(r'<a\s[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
                 lambda m: f'{m.group(2)} ({m.group(1)})', desc_html,
