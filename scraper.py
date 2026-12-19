@@ -101,6 +101,9 @@ INTERMEDIATE_FILES = {s: os.path.join("output", f"scraped_{s}.json") for s in AL
 # ---------------------------------------------------------------------------
 
 DARTMOUTH_DESC_TAGS = {"p", "br", "em", "i", "strong", "b", "ul", "ol", "li", "sup", "sub"}
+DARTMOUTH_BLOCK_TAGS = ["div", "section", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"]
+DARTMOUTH_BARE_LINK = re.compile(
+    r'(https?://[^\s<>"]*[^\s<>".,;:!?)\]}\'])|([\w.+-]+@[\w-]+(?:\.[\w-]+)+)')
 
 
 def _dartmouth_description(raw: str) -> str:
@@ -116,8 +119,25 @@ def _dartmouth_description(raw: str) -> str:
             tag.attrs = {"href": href}
         elif tag.name in DARTMOUTH_DESC_TAGS:
             tag.attrs = {}
+        elif tag.name in DARTMOUTH_BLOCK_TAGS and not tag.find(DARTMOUTH_BLOCK_TAGS + ["p", "ul", "ol"]):
+            # Unwrapped, its text would run into its neighbours'.
+            tag.name = "p"
+            tag.attrs = {}
         else:
             tag.unwrap()
+    # home.dartmouth.edu links the addresses publishers typed out; the feed leaves them as text.
+    soup.smooth()
+    for node in soup.find_all(string=True):
+        if node.find_parent("a"):
+            continue
+        pieces, pos = [], 0
+        for m in DARTMOUTH_BARE_LINK.finditer(node):
+            link = soup.new_tag("a", href=m.group(1) or f"mailto:{m.group(2)}")
+            link.string = m.group(0)
+            pieces += [node[pos:m.start()], link]
+            pos = m.end()
+        if pieces:
+            node.replace_with(*pieces, node[pos:])
     return str(soup).strip()
 
 
