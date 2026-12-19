@@ -2,7 +2,7 @@
 """
 Upper Valley Events Scraper
 Fetches 30 days of events from:
-  - home.dartmouth.edu/events
+  - home.dartmouth.edu/events (events.dartmouth.edu JSON feed)
   - avagallery.org (Neon CRM events portal)
   - shakermuseum.org/events (The Events Calendar REST API)
   - northernstage.org
@@ -20,7 +20,7 @@ import sys
 import time
 import traceback
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlencode, quote, quote_plus
 
@@ -32,6 +32,7 @@ except ImportError:
 
 import requests
 from bs4 import BeautifulSoup
+from bs4.element import PreformattedString
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -43,9 +44,9 @@ def _strftime(fmt: str, d) -> str:
     return d.strftime(fmt.replace("%-d", _DAY_FMT))
 
 
-DARTMOUTH_BASE = "https://home.dartmouth.edu"
-DARTMOUTH_AJAX_URL = f"{DARTMOUTH_BASE}/events/ajax/search"
-DARTMOUTH_DETAIL_URL = f"{DARTMOUTH_BASE}/events/event"
+# The calendar's own backend; home.dartmouth.edu, which renders it, turns scripts away.
+DARTMOUTH_FEED_URL = "https://events.dartmouth.edu/api/search.json"
+DARTMOUTH_DETAIL_URL = "https://home.dartmouth.edu/events/event"
 
 NORTHERNSTAGE_TICKET_SITE = "https://northernstage.my.salesforce-sites.com/ticket"
 NORTHERNSTAGE_APEXREMOTE = f"{NORTHERNSTAGE_TICKET_SITE}/apexremote"
@@ -83,11 +84,6 @@ BROWSER_HEADERS = {
 
 UNIMPORTANT_KEYWORDS = re.compile(r'\b(seminar|colloquium|thesis|dissertation)\b', re.IGNORECASE)
 
-MONTH_MAP = {
-    'Jan': 1, 'Feb': 2, 'Mar': 3, 'Apr': 4, 'May': 5, 'Jun': 6,
-    'Jul': 7, 'Aug': 8, 'Sep': 9, 'Oct': 10, 'Nov': 11, 'Dec': 12
-}
-
 THEATER_SOURCES = ["northernstage", "shakerbridgetheatre"]
 MOVIE_SOURCES = ["nugget", "lebanon6"]
 ALL_SOURCES = ["dartmouth", "avagallery", "shakermuseum"] + THEATER_SOURCES + MOVIE_SOURCES
@@ -104,111 +100,62 @@ INTERMEDIATE_FILES = {s: os.path.join("output", f"scraped_{s}.json") for s in AL
 # Dartmouth scraping
 # ---------------------------------------------------------------------------
 
-def fetch_event_list(start: date, end: date) -> str:
-    params = {"offset": 0, "limit": 300, "begin": start.isoformat(), "end": end.isoformat()}
-    print(f"Fetching Dartmouth event list ({start} to {end})...")
-    resp = requests.get(DARTMOUTH_AJAX_URL, params=params, timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
-    for cmd in data:
-        if cmd.get("command") == "eventsContent":
-            return cmd["content"]
-    raise ValueError("No eventsContent command found in API response")
+DARTMOUTH_DESC_TAGS = {"p", "br", "em", "i", "strong", "b", "ul", "ol", "li", "sup", "sub"}
 
 
-def parse_event_list(html: str, ref_year: int) -> list[dict]:
-    soup = BeautifulSoup(html, "html.parser")
-    events = []
-    for teaser in soup.find_all("div", class_="event-teaser"):
-        title_link = teaser.select_one(".event-teaser__title-link")
-        if not title_link:
-            continue
-        href = title_link.get("href", "")
-        m = re.search(r'event=(\d+)', href)
-        if not m:
-            continue
-        event_id = m.group(1)
-        day_el = teaser.select_one(".event-teaser__date-day")
-        month_el = teaser.select_one(".event-teaser__date-month")
-        day = int(day_el.get_text(strip=True)) if day_el else 0
-        month_str = month_el.get_text(strip=True) if month_el else ""
-        month = MONTH_MAP.get(month_str, 0)
-        year = ref_year
-        if month < date.today().month - 1:
-            year = ref_year + 1
-        time_el = teaser.select_one(".event-teaser__time")
-        time_str = time_el.get_text(strip=True) if time_el else ""
-        summary_el = teaser.select_one(".event-teaser__summary")
-        summary = summary_el.get_text(strip=True) if summary_el else ""
-        events.append({
-            "id": event_id,
-            "title": title_link.get_text(strip=True),
-            "date": date(year, month, day) if month and day else None,
-            "time_str": time_str,
-            "summary": summary,
-            "source": "dartmouth",
-        })
-    return events
+def _dartmouth_description(raw: str) -> str:
+    """The feed carries the markup its publishers pasted in: only structure and links stay."""
+    soup = BeautifulSoup(raw, "html.parser")
+    for node in soup.find_all(string=lambda s: isinstance(s, PreformattedString)):
+        node.extract()
+    for tag in soup.find_all(["script", "style"]):
+        tag.decompose()
+    for tag in soup.find_all(True):
+        href = tag.get("href") or ""
+        if tag.name == "a" and re.match(r'(?:https?|mailto):', href, re.IGNORECASE):
+            tag.attrs = {"href": href}
+        elif tag.name in DARTMOUTH_DESC_TAGS:
+            tag.attrs = {}
+        else:
+            tag.unwrap()
+    return str(soup).strip()
 
 
-def fetch_detail(event_id: str) -> tuple[str, str | None]:
-    try:
-        time.sleep(0.05)
-        resp = requests.get(DARTMOUTH_DETAIL_URL, params={"event": event_id}, timeout=30)
-        if resp.status_code == 200:
-            return event_id, resp.text
-    except Exception as e:
-        print(f"  Warning: failed to fetch event {event_id}: {e}", file=sys.stderr)
-    return event_id, None
+def _dartmouth_clock(dt: datetime, minutes: bool) -> str:
+    hour = dt.hour % 12 or 12
+    ampm = "am" if dt.hour < 12 else "pm"
+    return f"{hour}:{dt.minute:02d} {ampm}" if minutes else f"{hour} {ampm}"
 
 
-def parse_detail(html: str) -> dict:
-    soup = BeautifulSoup(html, "html.parser")
-    ld_tag = soup.find("script", type="application/ld+json")
-    ld = {}
-    if ld_tag and ld_tag.string:
-        try:
-            ld = json.loads(ld_tag.string)
-        except json.JSONDecodeError:
-            pass
-    meta_items = soup.select(".news-event--meta__item--text")
-    time_str = ""
-    if len(meta_items) >= 2:
-        time_str = meta_items[1].get_text(strip=True)
-        if time_str == "Add to Calendar":
-            time_str = ""
-    contact_el = soup.select_one(".news-event--details__group--contact .news-event--details__group-text")
-    contact = contact_el.get_text(strip=True) if contact_el else ""
-    body_el = soup.select_one(".news-event--body")
-    body_html = ""
-    if body_el:
-        for a in body_el.find_all("a", href=True):
-            if a["href"].startswith("/"):
-                a["href"] = DARTMOUTH_BASE + a["href"]
-        body_html = str(body_el.decode_contents())
-    start_iso = ld.get("startDate", "")
-    start_dt_utc = None
-    if start_iso:
-        try:
-            clean = re.sub(r'\.\d+', '', start_iso)
-            dt = datetime.fromisoformat(clean)
-            start_dt_utc = dt.astimezone(timezone.utc)
-        except (ValueError, TypeError):
-            pass
+def _dartmouth_event(row: dict) -> dict:
+    def text(key: str) -> str:
+        return html_mod.escape(row.get(key) or "", quote=False)
+
+    start = datetime.fromisoformat(row["time_start"])
+    finish = datetime.fromisoformat(row["end"])
+    if row["all_day"]:
+        time_str, duration = "All day", "1 day"
+    elif finish <= start:
+        time_str, duration = _dartmouth_clock(start, bool(start.minute)), ""
+    else:
+        minutes = bool(start.minute or finish.minute)
+        time_str = f"{_dartmouth_clock(start, minutes)} - {_dartmouth_clock(finish, minutes)}"
+        duration = f"{(finish - start) / timedelta(hours=1):.2f} hours"
     return {
-        "title": ld.get("name", ""),
-        "about": ld.get("about", ""),
-        "description": body_html or ld.get("description", ""),
-        "start_iso": start_iso,
-        "start_dt": start_dt_utc,
-        "location": (ld.get("location") or {}).get("name", ""),
-        "audience": ld.get("audience", ""),
-        "sponsor": ld.get("funder", ""),
-        "duration": ld.get("duration", ""),
-        "image": (ld.get("image") or [None])[0],
-        "url": ld.get("url", ""),
+        "id": str(row["id"]),
+        "title": re.sub(r'\s+', ' ', text("title")).strip(),
+        "date": date.fromisoformat(row["date_start"]),
         "time_str": time_str,
-        "contact": contact,
+        "source": "dartmouth",
+        "location": text("location"),
+        "audience": text("audiences"),
+        "sponsor": text("groups"),
+        "description": _dartmouth_description(row.get("description") or ""),
+        "about": text("summary"),
+        "image": html_mod.escape(row.get("image_url") or ""),
+        "url": f"{DARTMOUTH_DETAIL_URL}?{urlencode({'event': row['id']})}",
+        "start_dt": start.astimezone(timezone.utc),
+        "duration": duration,
     }
 
 
@@ -1592,52 +1539,16 @@ def load_scrape_results(source: str) -> tuple[list[dict], date, date]:
 # ---------------------------------------------------------------------------
 
 def run_scrape_dartmouth(today: date, end: date) -> list[dict]:
-    list_html = fetch_event_list(today, end)
-    raw_events = parse_event_list(list_html, today.year)
-    print(f"Found {len(raw_events)} Dartmouth event entries in listing")
-    if not raw_events:
-        # An empty listing is an outage on their side; failing keeps the last good data.
-        raise RuntimeError("Dartmouth listing is empty")
-    seen_ids: dict[str, dict] = {}
-    for ev in raw_events:
-        if ev["id"] not in seen_ids:
-            seen_ids[ev["id"]] = ev
-    unique_ids = list(seen_ids.keys())
-    print(f"Fetching details for {len(unique_ids)} unique Dartmouth events...")
-    details: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = {pool.submit(fetch_detail, eid): eid for eid in unique_ids}
-        done = 0
-        for future in as_completed(futures):
-            eid, detail_html = future.result()
-            done += 1
-            if detail_html:
-                details[eid] = parse_detail(detail_html)
-            if done % 20 == 0:
-                print(f"  {done}/{len(unique_ids)} details fetched...")
-    print(f"Successfully fetched {len(details)} Dartmouth detail pages")
-    combined = []
-    for ev in raw_events:
-        det = details.get(ev["id"], {})
-        merged = {**ev}
-        if det:
-            merged.update({
-                "title":    det.get("title") or ev["title"],
-                "time_str": det.get("time_str") or ev["time_str"],
-                "location": det.get("location", ""),
-                "audience": det.get("audience", ""),
-                "sponsor":  det.get("sponsor", ""),
-                "description": det.get("description", ""),
-                "about":    det.get("about", ""),
-                "image":    det.get("image", ""),
-                "url":      det.get("url", ""),
-                "contact":  det.get("contact", ""),
-                "start_dt": det.get("start_dt"),
-                "start_iso":det.get("start_iso", ""),
-                "duration": det.get("duration", ""),
-            })
-        combined.append(merged)
-    merged_events = merge_recurring(combined)
+    print(f"Fetching Dartmouth events feed ({today} to {end})...")
+    resp = requests.get(DARTMOUTH_FEED_URL,
+                        params={"begin": today.isoformat(), "end": end.isoformat()}, timeout=30)
+    resp.raise_for_status()
+    rows = resp.json()
+    print(f"Found {len(rows)} Dartmouth event entries in feed")
+    if not rows:
+        # An empty feed is an outage on their side; failing keeps the last good data.
+        raise RuntimeError("Dartmouth feed is empty")
+    merged_events = merge_recurring([_dartmouth_event(row) for row in rows if not row["canceled"]])
     print(f"After merging recurring: {len(merged_events)} distinct Dartmouth events")
     for ev in merged_events:
         ev["unimportant"] = is_unimportant(ev.get("title", ""), ev.get("audience", ""))
