@@ -102,11 +102,13 @@ INTERMEDIATE_FILES = {s: os.path.join("output", f"scraped_{s}.json") for s in AL
 
 DARTMOUTH_DESC_TAGS = {"p", "br", "em", "i", "strong", "b", "ul", "ol", "li", "sup", "sub"}
 DARTMOUTH_BLOCK_TAGS = ["div", "section", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"]
-# Typographic quotes, dashes and ellipses are the surrounding prose's, as is closing punctuation.
-_URL_STOP = r'\s<>"\u2018\u2019\u201c\u201d\u2013\u2014\u2026\u200b'
+# Typographic quotes, dashes and ellipses are the surrounding prose's, as are closing punctuation
+# and a parenthesis the URL did not open.
+_URL_CHAR = r'[^\s<>"()\u2018\u2019\u201c\u201d\u2013\u2014\u2026\u200b]'
 DARTMOUTH_BARE_LINK = re.compile(
-    rf'(https?://[^{_URL_STOP}]*[^{_URL_STOP}.,;:!?)\]}}\'])'
-    r'|((?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+)')
+    rf'(https?://(?:{_URL_CHAR}|\({_URL_CHAR}*\))+(?<![.,;:!?\]}}\']))'
+    # An address ends in letters that are not a file's extension ("logo@2x.png").
+    r'|((?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.(?!(?i:png|jpe?g|gif|svg|webp|pdf)\b)[A-Za-z]{2,}\b)')
 
 
 def _dartmouth_description(raw: str) -> str:
@@ -920,7 +922,8 @@ def gcal_url(ev: dict, occurrence_date: date) -> str:
     def link_text(m: re.Match) -> str:
         href, text = m.group(1), m.group(2)
         # A link that shows its own address says it once.
-        return text if href in (text, f"mailto:{text}") else f'{text} ({href})'
+        shown = re.sub(r'<[^>]+>', '', text).strip()
+        return text if href in (shown, f"mailto:{shown}") else f'{text} ({href})'
 
     _d = re.sub(r'<a\s[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', link_text, desc_html,
                 flags=re.IGNORECASE | re.DOTALL)
