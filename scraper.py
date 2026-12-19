@@ -102,8 +102,11 @@ INTERMEDIATE_FILES = {s: os.path.join("output", f"scraped_{s}.json") for s in AL
 
 DARTMOUTH_DESC_TAGS = {"p", "br", "em", "i", "strong", "b", "ul", "ol", "li", "sup", "sub"}
 DARTMOUTH_BLOCK_TAGS = ["div", "section", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"]
+# Typographic quotes, dashes and ellipses are the surrounding prose's, as is closing punctuation.
+_URL_STOP = r'\s<>"\u2018\u2019\u201c\u201d\u2013\u2014\u2026\u200b'
 DARTMOUTH_BARE_LINK = re.compile(
-    r'(https?://[^\s<>"]*[^\s<>".,;:!?)\]}\'])|([\w.+-]+@[\w-]+(?:\.[\w-]+)+)')
+    rf'(https?://[^{_URL_STOP}]*[^{_URL_STOP}.,;:!?)\]}}\'])'
+    r'|((?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+)')
 
 
 def _dartmouth_description(raw: str) -> str:
@@ -914,8 +917,12 @@ def gcal_url(ev: dict, occurrence_date: date) -> str:
     title = html_mod.unescape(ev.get("title", ""))
     location = html_mod.unescape(ev.get("location", "") or ev.get("address", ""))
     desc_html = ev.get("description") or ev.get("about") or ""
-    _d = re.sub(r'<a\s[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
-                lambda m: f'{m.group(2)} ({m.group(1)})', desc_html,
+    def link_text(m: re.Match) -> str:
+        href, text = m.group(1), m.group(2)
+        # A link that shows its own address says it once.
+        return text if href in (text, f"mailto:{text}") else f'{text} ({href})'
+
+    _d = re.sub(r'<a\s[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', link_text, desc_html,
                 flags=re.IGNORECASE | re.DOTALL)
     _d = re.sub(r'<(?:em|i)>(.*?)</(?:em|i)>', r'_\1_', _d, flags=re.IGNORECASE | re.DOTALL)
     _d = re.sub(r'<br\s*/?>', '\n', _d, flags=re.IGNORECASE)
